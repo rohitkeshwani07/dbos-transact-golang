@@ -96,6 +96,40 @@ func TestLockTTLExpiry(t *testing.T) {
 	}
 }
 
+func TestCompletionSignal(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	// Signal-before-wait: the token lingers so a late waiter still observes it.
+	if err := s.SignalCompletion(ctx, "wf-early"); err != nil {
+		t.Fatalf("SignalCompletion: %v", err)
+	}
+	if err := s.WaitCompletion(ctx, "wf-early", time.Second); err != nil {
+		t.Fatalf("WaitCompletion after early signal: %v", err)
+	}
+
+	// Wait-then-signal: a blocked waiter is woken by a concurrent signal.
+	done := make(chan error, 1)
+	go func() { done <- s.WaitCompletion(ctx, "wf-late", 5*time.Second) }()
+	time.Sleep(100 * time.Millisecond)
+	if err := s.SignalCompletion(ctx, "wf-late"); err != nil {
+		t.Fatalf("SignalCompletion: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitCompletion woke with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitCompletion did not wake on signal")
+	}
+
+	// Timeout when no signal arrives.
+	if err := s.WaitCompletion(ctx, "wf-never", 500*time.Millisecond); err != fe.ErrQueueEmpty {
+		t.Fatalf("WaitCompletion timeout = %v, want ErrQueueEmpty", err)
+	}
+}
+
 func TestStepCache(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()

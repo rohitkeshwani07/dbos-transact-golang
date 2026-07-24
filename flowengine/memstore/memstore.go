@@ -20,6 +20,7 @@ type State struct {
 	queues map[string][]string
 	locks  map[string]time.Time
 	steps  map[string]fe.StepResult // key: workflowID + step
+	done   map[string]chan struct{}
 }
 
 // NewState returns an empty in-memory StateStore.
@@ -29,6 +30,42 @@ func NewState() *State {
 		queues: make(map[string][]string),
 		locks:  make(map[string]time.Time),
 		steps:  make(map[string]fe.StepResult),
+		done:   make(map[string]chan struct{}),
+	}
+}
+
+func (s *State) doneChan(workflowID string) chan struct{} {
+	ch, ok := s.done[workflowID]
+	if !ok {
+		ch = make(chan struct{})
+		s.done[workflowID] = ch
+	}
+	return ch
+}
+
+func (s *State) SignalCompletion(_ context.Context, workflowID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch := s.doneChan(workflowID)
+	select {
+	case <-ch: // already closed
+	default:
+		close(ch)
+	}
+	return nil
+}
+
+func (s *State) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) error {
+	s.mu.Lock()
+	ch := s.doneChan(workflowID)
+	s.mu.Unlock()
+	select {
+	case <-ch:
+		return nil
+	case <-time.After(timeout):
+		return fe.ErrQueueEmpty
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

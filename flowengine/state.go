@@ -38,6 +38,14 @@ type StateStore interface {
 	AcquireLock(ctx context.Context, workflowID string, ttl time.Duration) (bool, error)
 	ReleaseLock(ctx context.Context, workflowID string) error
 
+	// SignalCompletion wakes any goroutine blocked in WaitCompletion for the
+	// workflow. It is called once the workflow reaches a terminal state.
+	SignalCompletion(ctx context.Context, workflowID string) error
+	// WaitCompletion blocks until the workflow is signaled complete or timeout
+	// elapses, returning ErrQueueEmpty on timeout. This lets Await observe
+	// completion event-driven instead of polling the durable history.
+	WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) error
+
 	// CacheStep/GetCachedStep provide the fast path for step memoization. The
 	// HistoryStore remains the durable source of truth.
 	CacheStep(ctx context.Context, workflowID string, stepID int, result StepResult) error

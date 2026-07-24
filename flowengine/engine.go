@@ -35,8 +35,14 @@ type Config struct {
 	// LockTTL bounds how long a single worker may hold a workflow's execution
 	// lock. Defaults to 60s.
 	LockTTL time.Duration
-	// PollInterval is how often Await and the scheduler poll. Defaults to 50ms.
+	// PollInterval is how often Await polls for workflow completion. Defaults
+	// to 50ms.
 	PollInterval time.Duration
+	// SchedulerInterval is how often the scheduler checks for due schedules.
+	// Defaults to 1s. It is intentionally decoupled from PollInterval so that a
+	// fast Await poll does not translate into a high-frequency scan of the
+	// schedules table.
+	SchedulerInterval time.Duration
 	// Logger is used for internal logging. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -48,11 +54,12 @@ type Engine struct {
 	state   StateStore
 	history HistoryStore
 
-	workers      int
-	queue        string
-	lockTTL      time.Duration
-	pollInterval time.Duration
-	logger       *slog.Logger
+	workers           int
+	queue             string
+	lockTTL           time.Duration
+	pollInterval      time.Duration
+	schedulerInterval time.Duration
+	logger            *slog.Logger
 
 	now func() time.Time
 
@@ -83,19 +90,23 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 50 * time.Millisecond
 	}
+	if cfg.SchedulerInterval <= 0 {
+		cfg.SchedulerInterval = time.Second
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
 	return &Engine{
-		state:        cfg.State,
-		history:      cfg.History,
-		workers:      cfg.Workers,
-		queue:        cfg.Queue,
-		lockTTL:      cfg.LockTTL,
-		pollInterval: cfg.PollInterval,
-		logger:       cfg.Logger,
-		now:          time.Now,
-		registry:     make(map[string]workflowFunc),
+		state:             cfg.State,
+		history:           cfg.History,
+		workers:           cfg.Workers,
+		queue:             cfg.Queue,
+		lockTTL:           cfg.LockTTL,
+		pollInterval:      cfg.PollInterval,
+		schedulerInterval: cfg.SchedulerInterval,
+		logger:            cfg.Logger,
+		now:               time.Now,
+		registry:          make(map[string]workflowFunc),
 	}, nil
 }
 
@@ -233,7 +244,11 @@ func (e *Engine) worker(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		id, err := e.state.Dequeue(ctx, e.queue, 200*time.Millisecond)
+		// Block in whole seconds: Redis BLPOP has one-second timeout
+		// granularity. A pushed item unblocks the pop immediately, and context
+		// cancellation unblocks it for prompt shutdown, so this only bounds the
+		// idle re-poll interval.
+		id, err := e.state.Dequeue(ctx, e.queue, time.Second)
 		if err != nil {
 			if errors.Is(err, ErrQueueEmpty) || errors.Is(err, context.Canceled) {
 				continue
@@ -271,17 +286,23 @@ func (e *Engine) execute(ctx context.Context, id string) {
 		_ = e.history.CompleteExecution(ctx, id, StatusError, nil,
 			fmt.Sprintf("workflow %q not registered", exec.Name), e.now())
 		_ = e.state.SetStatus(ctx, id, StatusError)
+		_ = e.state.SignalCompletion(ctx, id)
 		return
 	}
 
-	steps, err := e.history.GetSteps(ctx, id)
-	if err != nil {
-		e.logger.Error("flowengine load steps failed", "workflow_id", id, "error", err)
-		return
-	}
-	completed := make(map[int]StepResult, len(steps))
-	for _, s := range steps {
-		completed[s.StepID] = StepResult{Output: s.Output, Error: s.Error}
+	// Only a resume needs prior step results. A first attempt is still PENDING
+	// here (MarkStarted, which flips it to RUNNING, runs below and always
+	// precedes any step), so it has no checkpoints and we skip the read.
+	completed := make(map[int]StepResult)
+	if exec.Status != StatusPending {
+		steps, err := e.history.GetSteps(ctx, id)
+		if err != nil {
+			e.logger.Error("flowengine load steps failed", "workflow_id", id, "error", err)
+			return
+		}
+		for _, s := range steps {
+			completed[s.StepID] = StepResult{Output: s.Output, Error: s.Error}
+		}
 	}
 
 	now := e.now()
@@ -303,10 +324,12 @@ func (e *Engine) execute(ctx context.Context, id string) {
 	if runErr != nil {
 		_ = e.history.CompleteExecution(ctx, id, StatusError, nil, runErr.Error(), e.now())
 		_ = e.state.SetStatus(ctx, id, StatusError)
+		_ = e.state.SignalCompletion(ctx, id)
 		return
 	}
 	_ = e.history.CompleteExecution(ctx, id, StatusCompleted, output, "", e.now())
 	_ = e.state.SetStatus(ctx, id, StatusCompleted)
+	_ = e.state.SignalCompletion(ctx, id)
 }
 
 // Recover re-enqueues executions that were left PENDING or RUNNING, for example
@@ -346,10 +369,10 @@ func (e *Engine) GetStatus(ctx context.Context, id string) (WorkflowStatus, erro
 }
 
 // Await blocks until the workflow reaches a terminal state and returns its raw
-// output, or the workflow's error.
+// output, or the workflow's error. It observes completion event-driven via the
+// StateStore's completion signal, falling back to a periodic re-check (bounded
+// by PollInterval) so a missed signal cannot hang the caller.
 func (e *Engine) Await(ctx context.Context, id string) ([]byte, error) {
-	ticker := time.NewTicker(e.pollInterval)
-	defer ticker.Stop()
 	for {
 		exec, err := e.history.GetExecution(ctx, id)
 		if err != nil {
@@ -366,10 +389,11 @@ func (e *Engine) Await(ctx context.Context, id string) ([]byte, error) {
 		case StatusCancelled:
 			return nil, fmt.Errorf("workflow %s cancelled", id)
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ticker.C:
+		if err := e.state.WaitCompletion(ctx, id, e.pollInterval); err != nil {
+			if errors.Is(err, ErrQueueEmpty) {
+				continue // timed-out safety re-check
+			}
+			return nil, err
 		}
 	}
 }
@@ -412,7 +436,7 @@ func (e *Engine) RegisterSchedule(ctx context.Context, name, cronExpr, workflowN
 
 func (e *Engine) scheduler(ctx context.Context) {
 	defer e.wg.Done()
-	ticker := time.NewTicker(e.pollInterval)
+	ticker := time.NewTicker(e.schedulerInterval)
 	defer ticker.Stop()
 	for {
 		select {

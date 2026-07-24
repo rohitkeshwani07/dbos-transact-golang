@@ -93,8 +93,11 @@ func TestStepMemoization(t *testing.T) {
 	ctx := context.Background()
 
 	const id = "wf-memo"
+	// A workflow that started (RUNNING), recorded step 0, then crashed.
+	started := time.Now()
 	if err := hs.InsertExecution(ctx, fe.ExecutionRecord{
-		ID: id, Name: "memo", Status: fe.StatusPending, Input: mustJSON(t, 5), CreatedAt: time.Now(),
+		ID: id, Name: "memo", Status: fe.StatusRunning, Input: mustJSON(t, 5),
+		CreatedAt: started, StartedAt: &started,
 	}); err != nil {
 		t.Fatalf("InsertExecution: %v", err)
 	}

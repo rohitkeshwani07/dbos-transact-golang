@@ -20,7 +20,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func freePort(t *testing.T) int {
+func freePort(t testing.TB) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -33,7 +33,7 @@ func freePort(t *testing.T) int {
 // StartRedis launches a dedicated redis-server on a free port and returns its
 // address. The server is killed when the test finishes. The test is skipped if
 // redis-server is not on PATH.
-func StartRedis(t *testing.T) string {
+func StartRedis(t testing.TB) string {
 	t.Helper()
 	if _, err := exec.LookPath("redis-server"); err != nil {
 		t.Skip("redis-server not found on PATH; skipping Redis integration test")
@@ -72,7 +72,7 @@ func StartRedis(t *testing.T) string {
 // StartPostgres launches a throwaway postgres:16-alpine container and returns a
 // DSN once it is accepting connections. The container is removed when the test
 // finishes. The test is skipped if Docker is unavailable.
-func StartPostgres(t *testing.T) string {
+func StartPostgres(t testing.TB) string {
 	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not found on PATH; skipping Postgres integration test")
