@@ -1,0 +1,337 @@
+// Package memstore provides in-memory implementations of the flowengine
+// StateStore and HistoryStore interfaces. They are used for fast, deterministic
+// unit tests that do not require Redis or Postgres, and as a reference for the
+// semantics the real backends must satisfy.
+package memstore
+
+import (
+	"context"
+	"sort"
+	"sync"
+	"time"
+
+	fe "github.com/dbos-inc/dbos-transact-golang/flowengine"
+)
+
+// State is an in-memory flowengine.StateStore.
+type State struct {
+	mu     sync.Mutex
+	status map[string]fe.WorkflowStatus
+	queues map[string][]string
+	locks  map[string]time.Time
+	steps  map[string]fe.StepResult // key: workflowID + step
+}
+
+// NewState returns an empty in-memory StateStore.
+func NewState() *State {
+	return &State{
+		status: make(map[string]fe.WorkflowStatus),
+		queues: make(map[string][]string),
+		locks:  make(map[string]time.Time),
+		steps:  make(map[string]fe.StepResult),
+	}
+}
+
+func stepKey(workflowID string, stepID int) string {
+	return workflowID + "\x00" + itoa(stepID)
+}
+
+func itoa(i int) string {
+	// small, allocation-light integer formatting
+	if i == 0 {
+		return "0"
+	}
+	neg := i < 0
+	if neg {
+		i = -i
+	}
+	var buf [20]byte
+	pos := len(buf)
+	for i > 0 {
+		pos--
+		buf[pos] = byte('0' + i%10)
+		i /= 10
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	return string(buf[pos:])
+}
+
+func (s *State) SetStatus(_ context.Context, workflowID string, status fe.WorkflowStatus) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status[workflowID] = status
+	return nil
+}
+
+func (s *State) GetStatus(_ context.Context, workflowID string) (fe.WorkflowStatus, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.status[workflowID]
+	return st, ok, nil
+}
+
+func (s *State) Enqueue(_ context.Context, queue, workflowID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.queues[queue] = append(s.queues[queue], workflowID)
+	return nil
+}
+
+func (s *State) Dequeue(ctx context.Context, queue string, timeout time.Duration) (string, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		s.mu.Lock()
+		q := s.queues[queue]
+		if len(q) > 0 {
+			id := q[0]
+			s.queues[queue] = q[1:]
+			s.mu.Unlock()
+			return id, nil
+		}
+		s.mu.Unlock()
+
+		if time.Now().After(deadline) {
+			return "", fe.ErrQueueEmpty
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func (s *State) AcquireLock(_ context.Context, workflowID string, ttl time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if exp, ok := s.locks[workflowID]; ok && time.Now().Before(exp) {
+		return false, nil
+	}
+	s.locks[workflowID] = time.Now().Add(ttl)
+	return true, nil
+}
+
+func (s *State) ReleaseLock(_ context.Context, workflowID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.locks, workflowID)
+	return nil
+}
+
+func (s *State) CacheStep(_ context.Context, workflowID string, stepID int, result fe.StepResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steps[stepKey(workflowID, stepID)] = result
+	return nil
+}
+
+func (s *State) GetCachedStep(_ context.Context, workflowID string, stepID int) (fe.StepResult, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.steps[stepKey(workflowID, stepID)]
+	return r, ok, nil
+}
+
+func (s *State) Close() error { return nil }
+
+// History is an in-memory flowengine.HistoryStore.
+type History struct {
+	mu         sync.Mutex
+	executions map[string]*fe.ExecutionRecord
+	steps      map[string][]fe.StepRecord
+	schedules  map[string]fe.ScheduleRecord
+	timers     map[string]fe.TimerRecord
+	order      []string // insertion order of executions
+}
+
+// NewHistory returns an empty in-memory HistoryStore.
+func NewHistory() *History {
+	return &History{
+		executions: make(map[string]*fe.ExecutionRecord),
+		steps:      make(map[string][]fe.StepRecord),
+		schedules:  make(map[string]fe.ScheduleRecord),
+		timers:     make(map[string]fe.TimerRecord),
+	}
+}
+
+func (h *History) Migrate(context.Context) error { return nil }
+
+func (h *History) InsertExecution(_ context.Context, rec fe.ExecutionRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.executions[rec.ID]; ok {
+		return nil // idempotent
+	}
+	cp := rec
+	h.executions[rec.ID] = &cp
+	h.order = append(h.order, rec.ID)
+	return nil
+}
+
+func (h *History) MarkStarted(_ context.Context, id string, at time.Time) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, ok := h.executions[id]
+	if !ok {
+		return fe.ErrNotFound
+	}
+	if rec.StartedAt == nil {
+		t := at
+		rec.StartedAt = &t
+	}
+	rec.Status = fe.StatusRunning
+	rec.Attempts++
+	return nil
+}
+
+func (h *History) CompleteExecution(_ context.Context, id string, status fe.WorkflowStatus, output []byte, errStr string, at time.Time) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, ok := h.executions[id]
+	if !ok {
+		return fe.ErrNotFound
+	}
+	rec.Status = status
+	rec.Output = output
+	rec.Error = errStr
+	t := at
+	rec.CompletedAt = &t
+	return nil
+}
+
+func (h *History) GetExecution(_ context.Context, id string) (*fe.ExecutionRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	rec, ok := h.executions[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := *rec
+	return &cp, nil
+}
+
+func (h *History) ListExecutions(_ context.Context, filter fe.ListFilter) ([]fe.ExecutionRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []fe.ExecutionRecord
+	for _, id := range h.order {
+		rec := h.executions[id]
+		if filter.Status != "" && rec.Status != filter.Status {
+			continue
+		}
+		if filter.Name != "" && rec.Name != filter.Name {
+			continue
+		}
+		out = append(out, *rec)
+		if filter.Limit > 0 && len(out) >= filter.Limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (h *History) ListIncomplete(_ context.Context) ([]fe.ExecutionRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []fe.ExecutionRecord
+	for _, id := range h.order {
+		rec := h.executions[id]
+		if rec.Status == fe.StatusPending || rec.Status == fe.StatusRunning {
+			out = append(out, *rec)
+		}
+	}
+	return out, nil
+}
+
+func (h *History) RecordStep(_ context.Context, rec fe.StepRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, existing := range h.steps[rec.WorkflowID] {
+		if existing.StepID == rec.StepID {
+			return nil // idempotent: first write wins
+		}
+	}
+	h.steps[rec.WorkflowID] = append(h.steps[rec.WorkflowID], rec)
+	return nil
+}
+
+func (h *History) GetSteps(_ context.Context, workflowID string) ([]fe.StepRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	steps := append([]fe.StepRecord(nil), h.steps[workflowID]...)
+	sort.Slice(steps, func(i, j int) bool { return steps[i].StepID < steps[j].StepID })
+	return steps, nil
+}
+
+func (h *History) UpsertSchedule(_ context.Context, rec fe.ScheduleRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if existing, ok := h.schedules[rec.Name]; ok {
+		// preserve firing progress across re-registration
+		rec.LastFiredAt = existing.LastFiredAt
+		if !existing.NextFireAt.IsZero() {
+			rec.NextFireAt = existing.NextFireAt
+		}
+	}
+	h.schedules[rec.Name] = rec
+	return nil
+}
+
+func (h *History) ListSchedules(context.Context) ([]fe.ScheduleRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]fe.ScheduleRecord, 0, len(h.schedules))
+	for _, s := range h.schedules {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (h *History) UpdateScheduleFired(_ context.Context, name string, lastFired, nextFire time.Time) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s, ok := h.schedules[name]
+	if !ok {
+		return fe.ErrNotFound
+	}
+	lf := lastFired
+	s.LastFiredAt = &lf
+	s.NextFireAt = nextFire
+	h.schedules[name] = s
+	return nil
+}
+
+func (h *History) InsertTimer(_ context.Context, rec fe.TimerRecord) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.timers[rec.ID] = rec
+	return nil
+}
+
+func (h *History) GetTimer(_ context.Context, id string) (*fe.TimerRecord, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.timers[id]
+	if !ok {
+		return nil, nil
+	}
+	return &t, nil
+}
+
+func (h *History) MarkTimerFired(_ context.Context, id string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.timers[id]
+	if !ok {
+		return fe.ErrNotFound
+	}
+	t.Fired = true
+	h.timers[id] = t
+	return nil
+}
+
+func (h *History) Close() error { return nil }
