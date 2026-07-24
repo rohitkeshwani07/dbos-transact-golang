@@ -179,17 +179,6 @@ func (e *Engine) Enqueue(ctx context.Context, name string, input any, opts ...En
 		return "", fmt.Errorf("flowengine: encoding input: %w", err)
 	}
 
-	// Idempotency: if an execution with this ID already exists, do not create a
-	// duplicate. Re-enqueue only if it is not already terminal.
-	if existing, err := e.history.GetExecution(ctx, id); err == nil && existing != nil {
-		if !existing.Status.Terminal() {
-			if err := e.state.Enqueue(ctx, queue, id); err != nil {
-				return "", err
-			}
-		}
-		return id, nil
-	}
-
 	rec := ExecutionRecord{
 		ID:        id,
 		Name:      name,
@@ -198,9 +187,27 @@ func (e *Engine) Enqueue(ctx context.Context, name string, input any, opts ...En
 		Input:     encoded,
 		CreatedAt: e.now(),
 	}
-	if err := e.history.InsertExecution(ctx, rec); err != nil {
+	// Insert unconditionally; ON CONFLICT DO NOTHING makes this idempotent and
+	// tells us whether the row is new, avoiding a separate existence SELECT.
+	inserted, err := e.history.InsertExecution(ctx, rec)
+	if err != nil {
 		return "", err
 	}
+	if !inserted {
+		// An execution with this ID already existed (explicit-ID reuse). Only
+		// re-enqueue if it has not already reached a terminal state.
+		existing, err := e.history.GetExecution(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if existing != nil && !existing.Status.Terminal() {
+			if err := e.state.Enqueue(ctx, queue, id); err != nil {
+				return "", err
+			}
+		}
+		return id, nil
+	}
+
 	if err := e.state.SetStatus(ctx, id, StatusPending); err != nil {
 		return "", err
 	}
@@ -271,30 +278,30 @@ func (e *Engine) execute(ctx context.Context, id string) {
 	}
 	defer func() { _ = e.state.ReleaseLock(ctx, id) }()
 
-	exec, err := e.history.GetExecution(ctx, id)
-	if err != nil || exec == nil {
-		e.logger.Error("flowengine load execution failed", "workflow_id", id, "error", err)
+	// Atomically claim the execution: mark it RUNNING, bump attempts, stamp
+	// started_at, and read it back in one round trip. nil means it is gone or
+	// already terminal.
+	exec, err := e.history.StartExecution(ctx, id, e.now())
+	if err != nil {
+		e.logger.Error("flowengine claim execution failed", "workflow_id", id, "error", err)
 		return
 	}
-	if exec.Status.Terminal() {
+	if exec == nil {
 		return
 	}
+	_ = e.state.SetStatus(ctx, id, StatusRunning)
 
 	fn, ok := e.lookup(exec.Name)
 	if !ok {
 		e.logger.Error("flowengine workflow not registered", "name", exec.Name, "workflow_id", id)
-		_ = e.history.CompleteExecution(ctx, id, StatusError, nil,
-			fmt.Sprintf("workflow %q not registered", exec.Name), e.now())
-		_ = e.state.SetStatus(ctx, id, StatusError)
-		_ = e.state.SignalCompletion(ctx, id)
+		e.finish(ctx, id, StatusError, nil, fmt.Sprintf("workflow %q not registered", exec.Name))
 		return
 	}
 
-	// Only a resume needs prior step results. A first attempt is still PENDING
-	// here (MarkStarted, which flips it to RUNNING, runs below and always
-	// precedes any step), so it has no checkpoints and we skip the read.
+	// Only a resume needs prior step results. A first attempt has Attempts == 1
+	// (StartExecution just set it) and thus no checkpoints, so we skip the read.
 	completed := make(map[int]StepResult)
-	if exec.Status != StatusPending {
+	if exec.Attempts > 1 {
 		steps, err := e.history.GetSteps(ctx, id)
 		if err != nil {
 			e.logger.Error("flowengine load steps failed", "workflow_id", id, "error", err)
@@ -304,13 +311,6 @@ func (e *Engine) execute(ctx context.Context, id string) {
 			completed[s.StepID] = StepResult{Output: s.Output, Error: s.Error}
 		}
 	}
-
-	now := e.now()
-	if err := e.history.MarkStarted(ctx, id, now); err != nil {
-		e.logger.Error("flowengine mark started failed", "workflow_id", id, "error", err)
-		return
-	}
-	_ = e.state.SetStatus(ctx, id, StatusRunning)
 
 	w := &WorkflowContext{
 		ctx:        ctx,
@@ -322,14 +322,18 @@ func (e *Engine) execute(ctx context.Context, id string) {
 
 	output, runErr := fn(w, exec.Input)
 	if runErr != nil {
-		_ = e.history.CompleteExecution(ctx, id, StatusError, nil, runErr.Error(), e.now())
-		_ = e.state.SetStatus(ctx, id, StatusError)
-		_ = e.state.SignalCompletion(ctx, id)
+		e.finish(ctx, id, StatusError, nil, runErr.Error())
 		return
 	}
-	_ = e.history.CompleteExecution(ctx, id, StatusCompleted, output, "", e.now())
-	_ = e.state.SetStatus(ctx, id, StatusCompleted)
-	_ = e.state.SignalCompletion(ctx, id)
+	e.finish(ctx, id, StatusCompleted, output, "")
+}
+
+// finish records the terminal outcome durably and signals waiters with the
+// result so Await returns without touching the history store.
+func (e *Engine) finish(ctx context.Context, id string, status WorkflowStatus, output []byte, errStr string) {
+	_ = e.history.CompleteExecution(ctx, id, status, output, errStr, e.now())
+	_ = e.state.SetStatus(ctx, id, status)
+	_ = e.state.SignalCompletion(ctx, id, CompletionResult{Status: status, Output: output, Error: errStr})
 }
 
 // Recover re-enqueues executions that were left PENDING or RUNNING, for example
@@ -369,11 +373,20 @@ func (e *Engine) GetStatus(ctx context.Context, id string) (WorkflowStatus, erro
 }
 
 // Await blocks until the workflow reaches a terminal state and returns its raw
-// output, or the workflow's error. It observes completion event-driven via the
-// StateStore's completion signal, falling back to a periodic re-check (bounded
-// by PollInterval) so a missed signal cannot hang the caller.
+// output, or the workflow's error. On the happy path the terminal result is
+// delivered through the StateStore's completion signal, so no history read is
+// needed. If the signal times out (e.g. it was missed, or the result was
+// produced and expired before this call), it falls back to the durable history.
 func (e *Engine) Await(ctx context.Context, id string) ([]byte, error) {
 	for {
+		res, err := e.state.WaitCompletion(ctx, id, e.pollInterval)
+		if err == nil {
+			return terminalResult(id, res.Status, res.Output, res.Error)
+		}
+		if !errors.Is(err, ErrQueueEmpty) {
+			return nil, err
+		}
+		// Timed out waiting for a signal: reconcile against durable history.
 		exec, err := e.history.GetExecution(ctx, id)
 		if err != nil {
 			return nil, err
@@ -381,20 +394,25 @@ func (e *Engine) Await(ctx context.Context, id string) ([]byte, error) {
 		if exec == nil {
 			return nil, ErrNotFound
 		}
-		switch exec.Status {
-		case StatusCompleted:
-			return exec.Output, nil
-		case StatusError:
-			return nil, fmt.Errorf("%s", exec.Error)
-		case StatusCancelled:
-			return nil, fmt.Errorf("workflow %s cancelled", id)
+		if exec.Status.Terminal() {
+			return terminalResult(id, exec.Status, exec.Output, exec.Error)
 		}
-		if err := e.state.WaitCompletion(ctx, id, e.pollInterval); err != nil {
-			if errors.Is(err, ErrQueueEmpty) {
-				continue // timed-out safety re-check
-			}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+	}
+}
+
+func terminalResult(id string, status WorkflowStatus, output []byte, errStr string) ([]byte, error) {
+	switch status {
+	case StatusCompleted:
+		return output, nil
+	case StatusError:
+		return nil, fmt.Errorf("%s", errStr)
+	case StatusCancelled:
+		return nil, fmt.Errorf("workflow %s cancelled", id)
+	default:
+		return nil, fmt.Errorf("workflow %s not terminal: %s", id, status)
 	}
 }
 

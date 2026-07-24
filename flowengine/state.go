@@ -10,9 +10,17 @@ import (
 // available before the timeout elapses.
 var ErrQueueEmpty = errors.New("flowengine: queue empty")
 
-// StepResult is the cached outcome of a checkpointed step held in the
-// StateStore for fast in-flight memoization.
+// StepResult is the outcome of a checkpointed step.
 type StepResult struct {
+	Output []byte
+	Error  string
+}
+
+// CompletionResult is the terminal outcome of a workflow, delivered through the
+// StateStore's completion signal so that Await can return without reading the
+// durable history on the happy path.
+type CompletionResult struct {
+	Status WorkflowStatus
 	Output []byte
 	Error  string
 }
@@ -38,18 +46,13 @@ type StateStore interface {
 	AcquireLock(ctx context.Context, workflowID string, ttl time.Duration) (bool, error)
 	ReleaseLock(ctx context.Context, workflowID string) error
 
-	// SignalCompletion wakes any goroutine blocked in WaitCompletion for the
-	// workflow. It is called once the workflow reaches a terminal state.
-	SignalCompletion(ctx context.Context, workflowID string) error
-	// WaitCompletion blocks until the workflow is signaled complete or timeout
-	// elapses, returning ErrQueueEmpty on timeout. This lets Await observe
-	// completion event-driven instead of polling the durable history.
-	WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) error
-
-	// CacheStep/GetCachedStep provide the fast path for step memoization. The
-	// HistoryStore remains the durable source of truth.
-	CacheStep(ctx context.Context, workflowID string, stepID int, result StepResult) error
-	GetCachedStep(ctx context.Context, workflowID string, stepID int) (StepResult, bool, error)
+	// SignalCompletion delivers a workflow's terminal result to any goroutine
+	// blocked in WaitCompletion. It is called once the workflow finishes.
+	SignalCompletion(ctx context.Context, workflowID string, result CompletionResult) error
+	// WaitCompletion blocks until the workflow's result is signaled or timeout
+	// elapses, returning (nil, ErrQueueEmpty) on timeout. This lets Await
+	// observe completion event-driven, without reading the durable history.
+	WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) (*CompletionResult, error)
 
 	Close() error
 }

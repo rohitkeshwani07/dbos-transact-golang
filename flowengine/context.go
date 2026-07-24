@@ -37,22 +37,14 @@ func (w *WorkflowContext) nextStep() int {
 }
 
 // lookupStep returns a memoized step result if one was recorded on a prior
-// execution.
+// execution. The completed map is populated from the durable history when a
+// workflow resumes, so it is the single source of truth for memoization.
 func (w *WorkflowContext) lookupStep(stepID int) (StepResult, bool) {
-	// Prefer the in-memory map populated from the durable history at start.
-	if r, ok := w.completed[stepID]; ok {
-		return r, true
-	}
-	// Fall back to the hot cache in the StateStore.
-	if r, ok, err := w.engine.state.GetCachedStep(w.ctx, w.workflowID, stepID); err == nil && ok {
-		w.completed[stepID] = r
-		return r, true
-	}
-	return StepResult{}, false
+	r, ok := w.completed[stepID]
+	return r, ok
 }
 
-// recordStep persists a step result to both the durable history and the hot
-// cache.
+// recordStep durably checkpoints a step result.
 func (w *WorkflowContext) recordStep(stepID int, name string, res StepResult, started, completed time.Time) error {
 	rec := StepRecord{
 		WorkflowID:  w.workflowID,
@@ -67,8 +59,6 @@ func (w *WorkflowContext) recordStep(stepID int, name string, res StepResult, st
 		return err
 	}
 	w.completed[stepID] = res
-	// Best-effort cache; a miss simply falls back to history.
-	_ = w.engine.state.CacheStep(w.ctx, w.workflowID, stepID, res)
 	return nil
 }
 

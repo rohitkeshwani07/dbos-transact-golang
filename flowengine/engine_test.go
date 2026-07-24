@@ -93,11 +93,12 @@ func TestStepMemoization(t *testing.T) {
 	ctx := context.Background()
 
 	const id = "wf-memo"
-	// A workflow that started (RUNNING), recorded step 0, then crashed.
+	// A workflow that started (RUNNING), recorded step 0, then crashed. Attempts
+	// is 1 so that StartExecution's increment makes it a resume (2).
 	started := time.Now()
-	if err := hs.InsertExecution(ctx, fe.ExecutionRecord{
+	if _, err := hs.InsertExecution(ctx, fe.ExecutionRecord{
 		ID: id, Name: "memo", Status: fe.StatusRunning, Input: mustJSON(t, 5),
-		CreatedAt: started, StartedAt: &started,
+		CreatedAt: started, StartedAt: &started, Attempts: 1,
 	}); err != nil {
 		t.Fatalf("InsertExecution: %v", err)
 	}
@@ -175,7 +176,7 @@ func TestRecovery(t *testing.T) {
 	})
 
 	const id = "orphan"
-	if err := hs.InsertExecution(ctx, fe.ExecutionRecord{
+	if _, err := hs.InsertExecution(ctx, fe.ExecutionRecord{
 		ID: id, Name: "recoverable", Status: fe.StatusPending, Input: mustJSON(t, struct{}{}), CreatedAt: time.Now(),
 	}); err != nil {
 		t.Fatalf("InsertExecution: %v", err)

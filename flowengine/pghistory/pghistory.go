@@ -104,24 +104,36 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) InsertExecution(ctx context.Context, rec fe.ExecutionRecord) error {
-	_, err := s.pool.Exec(ctx, fmt.Sprintf(`
-		INSERT INTO %s.executions (id, name, status, queue, input, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
+func (s *Store) InsertExecution(ctx context.Context, rec fe.ExecutionRecord) (bool, error) {
+	tag, err := s.pool.Exec(ctx, fmt.Sprintf(`
+		INSERT INTO %s.executions (id, name, status, queue, input, attempts, created_at, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id) DO NOTHING`, s.schema),
-		rec.ID, rec.Name, string(rec.Status), rec.Queue, rec.Input, rec.CreatedAt)
-	return err
+		rec.ID, rec.Name, string(rec.Status), rec.Queue, rec.Input, rec.Attempts, rec.CreatedAt, rec.StartedAt)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-func (s *Store) MarkStarted(ctx context.Context, id string, at time.Time) error {
-	_, err := s.pool.Exec(ctx, fmt.Sprintf(`
+func (s *Store) StartExecution(ctx context.Context, id string, at time.Time) (*fe.ExecutionRecord, error) {
+	row := s.pool.QueryRow(ctx, fmt.Sprintf(`
 		UPDATE %s.executions
 		SET status = $2,
 		    attempts = attempts + 1,
 		    started_at = COALESCE(started_at, $3)
-		WHERE id = $1`, s.schema),
-		id, string(fe.StatusRunning), at)
-	return err
+		WHERE id = $1 AND status NOT IN ($4, $5, $6)
+		RETURNING %s`, s.schema, executionCols),
+		id, string(fe.StatusRunning), at,
+		string(fe.StatusCompleted), string(fe.StatusError), string(fe.StatusCancelled))
+	rec, err := scanExecution(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil // missing or already terminal
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rec, nil
 }
 
 func (s *Store) CompleteExecution(ctx context.Context, id string, status fe.WorkflowStatus, output []byte, errStr string, at time.Time) error {

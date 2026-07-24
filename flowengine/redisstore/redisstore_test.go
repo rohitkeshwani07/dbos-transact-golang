@@ -100,52 +100,48 @@ func TestCompletionSignal(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
 
+	want := fe.CompletionResult{Status: fe.StatusCompleted, Output: []byte(`{"x":1}`)}
+
 	// Signal-before-wait: the token lingers so a late waiter still observes it.
-	if err := s.SignalCompletion(ctx, "wf-early"); err != nil {
+	if err := s.SignalCompletion(ctx, "wf-early", want); err != nil {
 		t.Fatalf("SignalCompletion: %v", err)
 	}
-	if err := s.WaitCompletion(ctx, "wf-early", time.Second); err != nil {
+	got, err := s.WaitCompletion(ctx, "wf-early", time.Second)
+	if err != nil {
 		t.Fatalf("WaitCompletion after early signal: %v", err)
+	}
+	if got == nil || got.Status != fe.StatusCompleted || string(got.Output) != `{"x":1}` {
+		t.Fatalf("WaitCompletion payload = %+v, want %+v", got, want)
 	}
 
 	// Wait-then-signal: a blocked waiter is woken by a concurrent signal.
-	done := make(chan error, 1)
-	go func() { done <- s.WaitCompletion(ctx, "wf-late", 5*time.Second) }()
+	type result struct {
+		res *fe.CompletionResult
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		r, err := s.WaitCompletion(ctx, "wf-late", 5*time.Second)
+		done <- result{r, err}
+	}()
 	time.Sleep(100 * time.Millisecond)
-	if err := s.SignalCompletion(ctx, "wf-late"); err != nil {
+	if err := s.SignalCompletion(ctx, "wf-late", fe.CompletionResult{Status: fe.StatusError, Error: "boom"}); err != nil {
 		t.Fatalf("SignalCompletion: %v", err)
 	}
 	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("WaitCompletion woke with error: %v", err)
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("WaitCompletion woke with error: %v", r.err)
+		}
+		if r.res == nil || r.res.Status != fe.StatusError || r.res.Error != "boom" {
+			t.Fatalf("WaitCompletion payload = %+v", r.res)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("WaitCompletion did not wake on signal")
 	}
 
 	// Timeout when no signal arrives.
-	if err := s.WaitCompletion(ctx, "wf-never", 500*time.Millisecond); err != fe.ErrQueueEmpty {
+	if _, err := s.WaitCompletion(ctx, "wf-never", 500*time.Millisecond); err != fe.ErrQueueEmpty {
 		t.Fatalf("WaitCompletion timeout = %v, want ErrQueueEmpty", err)
-	}
-}
-
-func TestStepCache(t *testing.T) {
-	s := newStore(t)
-	ctx := context.Background()
-
-	if _, ok, err := s.GetCachedStep(ctx, "wf", 0); err != nil || ok {
-		t.Fatalf("GetCachedStep miss = (%v, %v)", ok, err)
-	}
-	want := fe.StepResult{Output: []byte(`{"x":1}`), Error: ""}
-	if err := s.CacheStep(ctx, "wf", 0, want); err != nil {
-		t.Fatalf("CacheStep: %v", err)
-	}
-	got, ok, err := s.GetCachedStep(ctx, "wf", 0)
-	if err != nil || !ok {
-		t.Fatalf("GetCachedStep hit = (%v, %v)", ok, err)
-	}
-	if string(got.Output) != string(want.Output) {
-		t.Fatalf("cached output = %s, want %s", got.Output, want.Output)
 	}
 }

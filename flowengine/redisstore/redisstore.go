@@ -58,9 +58,6 @@ func (s *Store) statusKey(id string) string { return s.namespace + ":status:" + 
 func (s *Store) queueKey(q string) string   { return s.namespace + ":queue:" + q }
 func (s *Store) lockKey(id string) string   { return s.namespace + ":lock:" + id }
 func (s *Store) doneKey(id string) string   { return s.namespace + ":done:" + id }
-func (s *Store) stepKey(id string, n int) string {
-	return fmt.Sprintf("%s:step:%s:%d", s.namespace, id, n)
-}
 
 // completionTTL bounds how long a completion signal lingers for a late waiter
 // before Redis reclaims it.
@@ -121,54 +118,42 @@ func (s *Store) ReleaseLock(ctx context.Context, workflowID string) error {
 	return s.rdb.Del(ctx, s.lockKey(workflowID)).Err()
 }
 
-// SignalCompletion pushes a completion token that a waiter consumes via a
-// blocking pop. The token carries a TTL so a signal with no waiter is reclaimed
-// rather than leaked, while still being available to a waiter that arrives
-// slightly late.
-func (s *Store) SignalCompletion(ctx context.Context, workflowID string) error {
+// SignalCompletion pushes the workflow's terminal result as a token that a
+// waiter consumes via a blocking pop. The token carries a TTL so a signal with
+// no waiter is reclaimed rather than leaked, while still being available to a
+// waiter that arrives slightly late.
+func (s *Store) SignalCompletion(ctx context.Context, workflowID string, result fe.CompletionResult) error {
+	payload, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
 	key := s.doneKey(workflowID)
 	pipe := s.rdb.TxPipeline()
-	pipe.LPush(ctx, key, "1")
+	pipe.LPush(ctx, key, payload)
 	pipe.Expire(ctx, key, completionTTL)
-	_, err := pipe.Exec(ctx)
+	_, err = pipe.Exec(ctx)
 	return err
 }
 
-func (s *Store) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) error {
-	_, err := s.rdb.BLPop(ctx, blockTimeout(timeout), s.doneKey(workflowID)).Result()
+func (s *Store) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) (*fe.CompletionResult, error) {
+	res, err := s.rdb.BLPop(ctx, blockTimeout(timeout), s.doneKey(workflowID)).Result()
 	if err == redis.Nil {
-		return fe.ErrQueueEmpty
+		return nil, fe.ErrQueueEmpty
 	}
 	if err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		return err
+		return nil, err
 	}
-	return nil
-}
-
-func (s *Store) CacheStep(ctx context.Context, workflowID string, stepID int, result fe.StepResult) error {
-	encoded, err := json.Marshal(result)
-	if err != nil {
-		return err
+	if len(res) != 2 {
+		return nil, fe.ErrQueueEmpty
 	}
-	return s.rdb.Set(ctx, s.stepKey(workflowID, stepID), encoded, 0).Err()
-}
-
-func (s *Store) GetCachedStep(ctx context.Context, workflowID string, stepID int) (fe.StepResult, bool, error) {
-	v, err := s.rdb.Get(ctx, s.stepKey(workflowID, stepID)).Bytes()
-	if err == redis.Nil {
-		return fe.StepResult{}, false, nil
+	var result fe.CompletionResult
+	if err := json.Unmarshal([]byte(res[1]), &result); err != nil {
+		return nil, err
 	}
-	if err != nil {
-		return fe.StepResult{}, false, err
-	}
-	var res fe.StepResult
-	if err := json.Unmarshal(v, &res); err != nil {
-		return fe.StepResult{}, false, err
-	}
-	return res, true, nil
+	return &result, nil
 }
 
 // Flush removes every key under the store's namespace. Intended for tests.

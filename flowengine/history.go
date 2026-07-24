@@ -68,9 +68,15 @@ type HistoryStore interface {
 	// Migrate creates the schema if it does not already exist.
 	Migrate(ctx context.Context) error
 
-	// Executions.
-	InsertExecution(ctx context.Context, rec ExecutionRecord) error
-	MarkStarted(ctx context.Context, id string, at time.Time) error
+	// Executions. InsertExecution reports whether a new row was inserted;
+	// false means an execution with that ID already existed (idempotent enqueue).
+	InsertExecution(ctx context.Context, rec ExecutionRecord) (bool, error)
+	// StartExecution atomically claims an execution for running: it marks the
+	// row RUNNING, bumps its attempt count, stamps started_at, and returns the
+	// updated record in a single round trip. It returns nil if the execution
+	// does not exist or is already terminal (nothing to run). The returned
+	// Attempts value distinguishes a first attempt (1) from a resume (>1).
+	StartExecution(ctx context.Context, id string, at time.Time) (*ExecutionRecord, error)
 	CompleteExecution(ctx context.Context, id string, status WorkflowStatus, output []byte, errStr string, at time.Time) error
 	GetExecution(ctx context.Context, id string) (*ExecutionRecord, error)
 	ListExecutions(ctx context.Context, filter ListFilter) ([]ExecutionRecord, error)

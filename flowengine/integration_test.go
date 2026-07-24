@@ -100,8 +100,11 @@ func TestIntegrationDurableMemoization(t *testing.T) {
 	// Simulate a prior partial run: execution exists (RUNNING) and step 0 was
 	// durably recorded in Postgres before the "crash".
 	now := time.Now()
-	if err := s.history.InsertExecution(ctx, fe.ExecutionRecord{
-		ID: id, Name: "resumable", Status: fe.StatusRunning, Input: []byte("null"), CreatedAt: now,
+	// Attempts is 1 so StartExecution's increment (→2) marks this a resume,
+	// causing prior step results to be loaded.
+	if _, err := s.history.InsertExecution(ctx, fe.ExecutionRecord{
+		ID: id, Name: "resumable", Status: fe.StatusRunning, Input: []byte("null"),
+		CreatedAt: now, StartedAt: &now, Attempts: 1,
 	}); err != nil {
 		t.Fatalf("InsertExecution: %v", err)
 	}

@@ -15,22 +15,22 @@ import (
 
 // State is an in-memory flowengine.StateStore.
 type State struct {
-	mu     sync.Mutex
-	status map[string]fe.WorkflowStatus
-	queues map[string][]string
-	locks  map[string]time.Time
-	steps  map[string]fe.StepResult // key: workflowID + step
-	done   map[string]chan struct{}
+	mu      sync.Mutex
+	status  map[string]fe.WorkflowStatus
+	queues  map[string][]string
+	locks   map[string]time.Time
+	done    map[string]chan struct{}
+	results map[string]*fe.CompletionResult
 }
 
 // NewState returns an empty in-memory StateStore.
 func NewState() *State {
 	return &State{
-		status: make(map[string]fe.WorkflowStatus),
-		queues: make(map[string][]string),
-		locks:  make(map[string]time.Time),
-		steps:  make(map[string]fe.StepResult),
-		done:   make(map[string]chan struct{}),
+		status:  make(map[string]fe.WorkflowStatus),
+		queues:  make(map[string][]string),
+		locks:   make(map[string]time.Time),
+		done:    make(map[string]chan struct{}),
+		results: make(map[string]*fe.CompletionResult),
 	}
 }
 
@@ -43,9 +43,11 @@ func (s *State) doneChan(workflowID string) chan struct{} {
 	return ch
 }
 
-func (s *State) SignalCompletion(_ context.Context, workflowID string) error {
+func (s *State) SignalCompletion(_ context.Context, workflowID string, result fe.CompletionResult) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	r := result
+	s.results[workflowID] = &r
 	ch := s.doneChan(workflowID)
 	select {
 	case <-ch: // already closed
@@ -55,45 +57,21 @@ func (s *State) SignalCompletion(_ context.Context, workflowID string) error {
 	return nil
 }
 
-func (s *State) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) error {
+func (s *State) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) (*fe.CompletionResult, error) {
 	s.mu.Lock()
 	ch := s.doneChan(workflowID)
 	s.mu.Unlock()
 	select {
 	case <-ch:
-		return nil
+		s.mu.Lock()
+		r := s.results[workflowID]
+		s.mu.Unlock()
+		return r, nil
 	case <-time.After(timeout):
-		return fe.ErrQueueEmpty
+		return nil, fe.ErrQueueEmpty
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-}
-
-func stepKey(workflowID string, stepID int) string {
-	return workflowID + "\x00" + itoa(stepID)
-}
-
-func itoa(i int) string {
-	// small, allocation-light integer formatting
-	if i == 0 {
-		return "0"
-	}
-	neg := i < 0
-	if neg {
-		i = -i
-	}
-	var buf [20]byte
-	pos := len(buf)
-	for i > 0 {
-		pos--
-		buf[pos] = byte('0' + i%10)
-		i /= 10
-	}
-	if neg {
-		pos--
-		buf[pos] = '-'
-	}
-	return string(buf[pos:])
 }
 
 func (s *State) SetStatus(_ context.Context, workflowID string, status fe.WorkflowStatus) error {
@@ -158,20 +136,6 @@ func (s *State) ReleaseLock(_ context.Context, workflowID string) error {
 	return nil
 }
 
-func (s *State) CacheStep(_ context.Context, workflowID string, stepID int, result fe.StepResult) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.steps[stepKey(workflowID, stepID)] = result
-	return nil
-}
-
-func (s *State) GetCachedStep(_ context.Context, workflowID string, stepID int) (fe.StepResult, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r, ok := s.steps[stepKey(workflowID, stepID)]
-	return r, ok, nil
-}
-
 func (s *State) Close() error { return nil }
 
 // History is an in-memory flowengine.HistoryStore.
@@ -196,24 +160,24 @@ func NewHistory() *History {
 
 func (h *History) Migrate(context.Context) error { return nil }
 
-func (h *History) InsertExecution(_ context.Context, rec fe.ExecutionRecord) error {
+func (h *History) InsertExecution(_ context.Context, rec fe.ExecutionRecord) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.executions[rec.ID]; ok {
-		return nil // idempotent
+		return false, nil // idempotent: already exists
 	}
 	cp := rec
 	h.executions[rec.ID] = &cp
 	h.order = append(h.order, rec.ID)
-	return nil
+	return true, nil
 }
 
-func (h *History) MarkStarted(_ context.Context, id string, at time.Time) error {
+func (h *History) StartExecution(_ context.Context, id string, at time.Time) (*fe.ExecutionRecord, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	rec, ok := h.executions[id]
-	if !ok {
-		return fe.ErrNotFound
+	if !ok || rec.Status.Terminal() {
+		return nil, nil
 	}
 	if rec.StartedAt == nil {
 		t := at
@@ -221,7 +185,8 @@ func (h *History) MarkStarted(_ context.Context, id string, at time.Time) error 
 	}
 	rec.Status = fe.StatusRunning
 	rec.Attempts++
-	return nil
+	cp := *rec
+	return &cp, nil
 }
 
 func (h *History) CompleteExecution(_ context.Context, id string, status fe.WorkflowStatus, output []byte, errStr string, at time.Time) error {
