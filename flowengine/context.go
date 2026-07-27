@@ -44,21 +44,27 @@ func (w *WorkflowContext) lookupStep(stepID int) (StepResult, bool) {
 	return r, ok
 }
 
-// recordStep durably checkpoints a step result.
+// recordStep checkpoints a step result to the hot StateStore (the memoization
+// source of truth on the fast path) and mirrors it to the durable history in
+// the background.
 func (w *WorkflowContext) recordStep(stepID int, name string, res StepResult, started, completed time.Time) error {
-	rec := StepRecord{
-		WorkflowID:  w.workflowID,
-		StepID:      stepID,
-		Name:        name,
-		Output:      res.Output,
-		Error:       res.Error,
-		StartedAt:   started,
-		CompletedAt: completed,
-	}
-	if err := w.engine.history.RecordStep(w.ctx, rec); err != nil {
+	if err := w.engine.state.RecordStep(w.ctx, w.workflowID, stepID, res); err != nil {
 		return err
 	}
 	w.completed[stepID] = res
+	e := w.engine
+	id := w.workflowID
+	e.persist(id, "step", func(ctx context.Context) error {
+		return e.history.RecordStep(ctx, StepRecord{
+			WorkflowID:  id,
+			StepID:      stepID,
+			Name:        name,
+			Output:      res.Output,
+			Error:       res.Error,
+			StartedAt:   started,
+			CompletedAt: completed,
+		})
+	})
 	return nil
 }
 

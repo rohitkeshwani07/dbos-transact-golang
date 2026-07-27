@@ -84,27 +84,86 @@ func TestBasicWorkflow(t *testing.T) {
 	}
 }
 
+// TestDurableMirrorConsistent verifies the write-behind Postgres mirror ends
+// consistent: after a workflow completes and the write-behind queue drains, the
+// durable history reflects the terminal status, output, and every step — in the
+// right order despite being written asynchronously.
+func TestDurableMirrorConsistent(t *testing.T) {
+	e, _, hs := newTestEngine(t)
+	ctx := context.Background()
+
+	fe.RegisterWorkflow(e, "mirror", func(w *fe.WorkflowContext, in int) (int, error) {
+		a, err := fe.RunStep(w, "s0", func(context.Context) (int, error) { return in + 1, nil })
+		if err != nil {
+			return 0, err
+		}
+		return fe.RunStep(w, "s1", func(context.Context) (int, error) { return a * 10, nil })
+	})
+
+	if err := e.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer e.Shutdown()
+
+	const n = 25
+	ids := make([]string, n)
+	for i := range ids {
+		id, err := e.Enqueue(ctx, "mirror", i)
+		if err != nil {
+			t.Fatalf("Enqueue: %v", err)
+		}
+		ids[i] = id
+	}
+	for _, id := range ids {
+		if _, err := fe.AwaitResult[int](ctx, e, id); err != nil {
+			t.Fatalf("Await: %v", err)
+		}
+	}
+
+	e.Sync() // drain the write-behind queue
+
+	for i, id := range ids {
+		rec, err := hs.GetExecution(ctx, id)
+		if err != nil {
+			t.Fatalf("GetExecution: %v", err)
+		}
+		if rec == nil {
+			t.Fatalf("workflow %s missing from durable mirror", id)
+		}
+		if rec.Status != fe.StatusCompleted {
+			t.Fatalf("mirror status = %s, want COMPLETED (ordering bug?)", rec.Status)
+		}
+		want := mustJSON(t, (i+1)*10)
+		if string(rec.Output) != string(want) {
+			t.Fatalf("mirror output = %s, want %s", rec.Output, want)
+		}
+		steps, err := hs.GetSteps(ctx, id)
+		if err != nil {
+			t.Fatalf("GetSteps: %v", err)
+		}
+		if len(steps) != 2 {
+			t.Fatalf("mirror recorded %d steps, want 2", len(steps))
+		}
+	}
+}
+
 // TestStepMemoization proves a step recorded on a prior execution is not
 // re-run: the engine returns the checkpointed value instead. This is the core
-// durability guarantee. We pre-seed the history as if a worker had recorded
+// durability guarantee. We pre-seed the hot store as if a worker had recorded
 // step 0 then crashed, then drive the workflow through the normal worker path.
 func TestStepMemoization(t *testing.T) {
-	e, _, hs := newTestEngine(t)
+	e, st, _ := newTestEngine(t)
 	ctx := context.Background()
 
 	const id = "wf-memo"
 	// A workflow that started (RUNNING), recorded step 0, then crashed. Attempts
-	// is 1 so that StartExecution's increment makes it a resume (2).
-	started := time.Now()
-	if _, err := hs.InsertExecution(ctx, fe.ExecutionRecord{
-		ID: id, Name: "memo", Status: fe.StatusRunning, Input: mustJSON(t, 5),
-		CreatedAt: started, StartedAt: &started, Attempts: 1,
+	// is 1 so that ClaimExecution's increment makes it a resume (2).
+	if err := st.PutExecution(ctx, fe.ExecutionState{
+		ID: id, Name: "memo", Status: fe.StatusRunning, Input: mustJSON(t, 5), Attempts: 1,
 	}); err != nil {
-		t.Fatalf("InsertExecution: %v", err)
+		t.Fatalf("PutExecution: %v", err)
 	}
-	if err := hs.RecordStep(ctx, fe.StepRecord{
-		WorkflowID: id, StepID: 0, Name: "a", Output: mustJSON(t, 99),
-	}); err != nil {
+	if err := st.RecordStep(ctx, id, 0, fe.StepResult{Output: mustJSON(t, 99)}); err != nil {
 		t.Fatalf("RecordStep: %v", err)
 	}
 
@@ -243,9 +302,17 @@ func TestIdempotentEnqueue(t *testing.T) {
 
 	fe.RegisterWorkflow(e, "noop", func(w *fe.WorkflowContext, _ int) (int, error) { return 1, nil })
 
+	if err := e.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer e.Shutdown()
+
 	id1, err := e.Enqueue(ctx, "noop", 0, fe.EnqueueOptions{WorkflowID: "fixed"})
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
+	}
+	if _, err := fe.AwaitResult[int](ctx, e, id1); err != nil {
+		t.Fatalf("Await: %v", err)
 	}
 	id2, err := e.Enqueue(ctx, "noop", 0, fe.EnqueueOptions{WorkflowID: "fixed"})
 	if err != nil {
@@ -254,12 +321,14 @@ func TestIdempotentEnqueue(t *testing.T) {
 	if id1 != "fixed" || id2 != "fixed" {
 		t.Fatalf("ids = %q, %q", id1, id2)
 	}
+	// Flush the write-behind queue, then assert exactly one durable execution.
+	e.Sync()
 	execs, err := hs.ListExecutions(ctx, fe.ListFilter{})
 	if err != nil {
 		t.Fatalf("ListExecutions: %v", err)
 	}
 	if len(execs) != 1 {
-		t.Fatalf("created %d executions, want 1 (idempotent)", len(execs))
+		t.Fatalf("created %d durable executions, want 1 (idempotent)", len(execs))
 	}
 }
 

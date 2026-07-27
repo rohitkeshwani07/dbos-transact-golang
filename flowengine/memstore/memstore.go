@@ -16,21 +16,23 @@ import (
 // State is an in-memory flowengine.StateStore.
 type State struct {
 	mu      sync.Mutex
-	status  map[string]fe.WorkflowStatus
+	execs   map[string]*fe.ExecutionState
 	queues  map[string][]string
 	locks   map[string]time.Time
 	done    map[string]chan struct{}
 	results map[string]*fe.CompletionResult
+	steps   map[string]map[int]fe.StepResult
 }
 
 // NewState returns an empty in-memory StateStore.
 func NewState() *State {
 	return &State{
-		status:  make(map[string]fe.WorkflowStatus),
+		execs:   make(map[string]*fe.ExecutionState),
 		queues:  make(map[string][]string),
 		locks:   make(map[string]time.Time),
 		done:    make(map[string]chan struct{}),
 		results: make(map[string]*fe.CompletionResult),
+		steps:   make(map[string]map[int]fe.StepResult),
 	}
 }
 
@@ -43,9 +45,7 @@ func (s *State) doneChan(workflowID string) chan struct{} {
 	return ch
 }
 
-func (s *State) SignalCompletion(_ context.Context, workflowID string, result fe.CompletionResult) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *State) signal(workflowID string, result fe.CompletionResult) {
 	r := result
 	s.results[workflowID] = &r
 	ch := s.doneChan(workflowID)
@@ -54,7 +54,6 @@ func (s *State) SignalCompletion(_ context.Context, workflowID string, result fe
 	default:
 		close(ch)
 	}
-	return nil
 }
 
 func (s *State) WaitCompletion(ctx context.Context, workflowID string, timeout time.Duration) (*fe.CompletionResult, error) {
@@ -74,18 +73,84 @@ func (s *State) WaitCompletion(ctx context.Context, workflowID string, timeout t
 	}
 }
 
-func (s *State) SetStatus(_ context.Context, workflowID string, status fe.WorkflowStatus) error {
+func (s *State) PutExecution(_ context.Context, state fe.ExecutionState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.status[workflowID] = status
+	cp := state
+	s.execs[state.ID] = &cp
 	return nil
 }
 
-func (s *State) GetStatus(_ context.Context, workflowID string) (fe.WorkflowStatus, bool, error) {
+func (s *State) GetExecution(_ context.Context, workflowID string) (*fe.ExecutionState, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st, ok := s.status[workflowID]
-	return st, ok, nil
+	e, ok := s.execs[workflowID]
+	if !ok {
+		return nil, false, nil
+	}
+	cp := *e
+	return &cp, true, nil
+}
+
+func (s *State) ClaimExecution(_ context.Context, workflowID string) (*fe.ExecutionState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.execs[workflowID]
+	if !ok || e.Status.Terminal() {
+		return nil, nil
+	}
+	e.Status = fe.StatusRunning
+	e.Attempts++
+	cp := *e
+	return &cp, nil
+}
+
+func (s *State) FinalizeExecution(_ context.Context, workflowID string, status fe.WorkflowStatus, output []byte, errStr string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.execs[workflowID]; ok {
+		e.Status = status
+		e.Output = output
+		e.Error = errStr
+	}
+	s.signal(workflowID, fe.CompletionResult{Status: status, Output: output, Error: errStr})
+	return nil
+}
+
+func (s *State) ListIncomplete(_ context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for id, e := range s.execs {
+		if !e.Status.Terminal() {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func (s *State) RecordStep(_ context.Context, workflowID string, stepID int, result fe.StepResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.steps[workflowID]
+	if !ok {
+		m = make(map[int]fe.StepResult)
+		s.steps[workflowID] = m
+	}
+	if _, exists := m[stepID]; !exists {
+		m[stepID] = result // first write wins
+	}
+	return nil
+}
+
+func (s *State) GetSteps(_ context.Context, workflowID string) (map[int]fe.StepResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[int]fe.StepResult, len(s.steps[workflowID]))
+	for k, v := range s.steps[workflowID] {
+		out[k] = v
+	}
+	return out, nil
 }
 
 func (s *State) Enqueue(_ context.Context, queue, workflowID string) error {

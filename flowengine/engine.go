@@ -43,6 +43,13 @@ type Config struct {
 	// fast Await poll does not translate into a high-frequency scan of the
 	// schedules table.
 	SchedulerInterval time.Duration
+	// PersistWorkers is the number of background goroutines that mirror hot
+	// state to the durable HistoryStore. Defaults to 8.
+	PersistWorkers int
+	// PersistBuffer is the capacity of the write-behind queue. When full, the
+	// hot path blocks (backpressure) rather than dropping durable writes.
+	// Defaults to 8192.
+	PersistBuffer int
 	// Logger is used for internal logging. Defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -59,6 +66,8 @@ type Engine struct {
 	lockTTL           time.Duration
 	pollInterval      time.Duration
 	schedulerInterval time.Duration
+	persistWorkers    int
+	persistBuffer     int
 	logger            *slog.Logger
 
 	now func() time.Time
@@ -68,6 +77,15 @@ type Engine struct {
 
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+
+	// Write-behind persistence: hot-path writes go to the StateStore (Redis)
+	// synchronously and are mirrored to the HistoryStore (Postgres) here. Tasks
+	// are sharded by workflow ID across per-worker queues so that all durable
+	// writes for a given workflow are applied in submission order (insert →
+	// start → steps → complete), keeping the durable mirror consistent.
+	persistShards []chan func(context.Context)
+	persistWG     sync.WaitGroup // tracks queued + in-flight durable writes
+	persistPool   sync.WaitGroup // tracks persistence worker goroutines
 }
 
 // NewEngine constructs an Engine from cfg.
@@ -93,6 +111,12 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.SchedulerInterval <= 0 {
 		cfg.SchedulerInterval = time.Second
 	}
+	if cfg.PersistWorkers <= 0 {
+		cfg.PersistWorkers = 8
+	}
+	if cfg.PersistBuffer <= 0 {
+		cfg.PersistBuffer = 8192
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -104,10 +128,53 @@ func NewEngine(cfg Config) (*Engine, error) {
 		lockTTL:           cfg.LockTTL,
 		pollInterval:      cfg.PollInterval,
 		schedulerInterval: cfg.SchedulerInterval,
+		persistWorkers:    cfg.PersistWorkers,
+		persistBuffer:     cfg.PersistBuffer,
 		logger:            cfg.Logger,
 		now:               time.Now,
 		registry:          make(map[string]workflowFunc),
 	}, nil
+}
+
+// persistShardFor maps a workflow ID to a persistence shard so that all durable
+// writes for the same workflow are serialized on one worker, preserving order.
+func (e *Engine) persistShardFor(id string) chan func(context.Context) {
+	var h uint32 = 2166136261
+	for i := 0; i < len(id); i++ { // FNV-1a
+		h ^= uint32(id[i])
+		h *= 16777619
+	}
+	return e.persistShards[h%uint32(len(e.persistShards))]
+}
+
+// persist submits a durable write for workflow id to its ordered write-behind
+// queue. The write runs on a background goroutine against a context that
+// outlives the request, so the hot path returns without waiting on the
+// HistoryStore. It blocks only if the shard buffer is full (backpressure),
+// which both bounds memory and preserves per-workflow ordering.
+func (e *Engine) persist(id, label string, fn func(context.Context) error) {
+	e.persistWG.Add(1)
+	task := func(ctx context.Context) {
+		defer e.persistWG.Done()
+		if err := fn(ctx); err != nil {
+			e.logger.Error("flowengine durable write failed", "op", label, "workflow_id", id, "error", err)
+		}
+	}
+	e.persistShardFor(id) <- task
+}
+
+func (e *Engine) persistWorker(ctx context.Context, shard chan func(context.Context)) {
+	defer e.persistPool.Done()
+	for task := range shard {
+		task(ctx)
+	}
+}
+
+// Sync blocks until all durable writes submitted so far have been applied to
+// the HistoryStore. It is primarily useful in tests that inspect the history
+// store directly after driving the engine.
+func (e *Engine) Sync() {
+	e.persistWG.Wait()
 }
 
 // Migrate initializes the durable history schema.
@@ -165,6 +232,7 @@ func (e *Engine) Enqueue(ctx context.Context, name string, input any, opts ...En
 	if len(opts) > 0 {
 		opt = opts[0]
 	}
+	explicitID := opt.WorkflowID != ""
 	id := opt.WorkflowID
 	if id == "" {
 		id = uuid.NewString()
@@ -179,41 +247,42 @@ func (e *Engine) Enqueue(ctx context.Context, name string, input any, opts ...En
 		return "", fmt.Errorf("flowengine: encoding input: %w", err)
 	}
 
-	rec := ExecutionRecord{
-		ID:        id,
-		Name:      name,
-		Status:    StatusPending,
-		Queue:     queue,
-		Input:     encoded,
-		CreatedAt: e.now(),
-	}
-	// Insert unconditionally; ON CONFLICT DO NOTHING makes this idempotent and
-	// tells us whether the row is new, avoiding a separate existence SELECT.
-	inserted, err := e.history.InsertExecution(ctx, rec)
-	if err != nil {
-		return "", err
-	}
-	if !inserted {
-		// An execution with this ID already existed (explicit-ID reuse). Only
-		// re-enqueue if it has not already reached a terminal state.
-		existing, err := e.history.GetExecution(ctx, id)
-		if err != nil {
+	// Idempotency only matters when the caller supplied an explicit ID; an
+	// auto-generated UUID cannot collide, so we skip the existence check on the
+	// common path. For an explicit reuse, do not duplicate an existing record;
+	// only re-enqueue if it is still runnable.
+	if explicitID {
+		if existing, ok, err := e.state.GetExecution(ctx, id); err != nil {
 			return "", err
-		}
-		if existing != nil && !existing.Status.Terminal() {
-			if err := e.state.Enqueue(ctx, queue, id); err != nil {
-				return "", err
+		} else if ok {
+			if !existing.Status.Terminal() {
+				if err := e.state.Enqueue(ctx, queue, id); err != nil {
+					return "", err
+				}
 			}
+			return id, nil
 		}
-		return id, nil
 	}
 
-	if err := e.state.SetStatus(ctx, id, StatusPending); err != nil {
+	// Write the hot record to the StateStore (the hot-path source of truth),
+	// enqueue it, and mirror the durable insert to the HistoryStore in the
+	// background.
+	if err := e.state.PutExecution(ctx, ExecutionState{
+		ID: id, Name: name, Queue: queue, Input: encoded, Status: StatusPending,
+	}); err != nil {
 		return "", err
 	}
 	if err := e.state.Enqueue(ctx, queue, id); err != nil {
 		return "", err
 	}
+	createdAt := e.now()
+	e.persist(id, "insert", func(ctx context.Context) error {
+		_, err := e.history.InsertExecution(ctx, ExecutionRecord{
+			ID: id, Name: name, Status: StatusPending, Queue: queue,
+			Input: encoded, CreatedAt: createdAt,
+		})
+		return err
+	})
 	return id, nil
 }
 
@@ -222,6 +291,17 @@ func (e *Engine) Enqueue(ctx context.Context, name string, input any, opts ...En
 func (e *Engine) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
+
+	// Persistence workers use a background context so durable mirror writes
+	// complete even after the request that queued them returns. Each worker owns
+	// one shard so per-workflow write order is preserved.
+	e.persistShards = make([]chan func(context.Context), e.persistWorkers)
+	for i := 0; i < e.persistWorkers; i++ {
+		shard := make(chan func(context.Context), e.persistBuffer)
+		e.persistShards[i] = shard
+		e.persistPool.Add(1)
+		go e.persistWorker(context.Background(), shard)
+	}
 
 	if err := e.Recover(ctx); err != nil {
 		cancel()
@@ -237,12 +317,19 @@ func (e *Engine) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown stops workers and the scheduler and waits for them to exit.
+// Shutdown stops workers and the scheduler, then drains all pending durable
+// writes to the HistoryStore before returning.
 func (e *Engine) Shutdown() {
 	if e.cancel != nil {
 		e.cancel()
 	}
 	e.wg.Wait()
+	// All executions have finished submitting durable writes; drain them.
+	e.persistWG.Wait()
+	for _, shard := range e.persistShards {
+		close(shard)
+	}
+	e.persistPool.Wait()
 }
 
 func (e *Engine) worker(ctx context.Context) {
@@ -278,10 +365,10 @@ func (e *Engine) execute(ctx context.Context, id string) {
 	}
 	defer func() { _ = e.state.ReleaseLock(ctx, id) }()
 
-	// Atomically claim the execution: mark it RUNNING, bump attempts, stamp
-	// started_at, and read it back in one round trip. nil means it is gone or
-	// already terminal.
-	exec, err := e.history.StartExecution(ctx, id, e.now())
+	// Atomically claim the hot record in Redis: mark it RUNNING, bump attempts,
+	// and read it back in one round trip. nil means it is gone or already
+	// terminal. The durable "started" mirror is written behind us.
+	exec, err := e.state.ClaimExecution(ctx, id)
 	if err != nil {
 		e.logger.Error("flowengine claim execution failed", "workflow_id", id, "error", err)
 		return
@@ -289,7 +376,11 @@ func (e *Engine) execute(ctx context.Context, id string) {
 	if exec == nil {
 		return
 	}
-	_ = e.state.SetStatus(ctx, id, StatusRunning)
+	attempts := exec.Attempts
+	e.persist(id, "start", func(ctx context.Context) error {
+		_, err := e.history.StartExecution(ctx, id, e.now())
+		return err
+	})
 
 	fn, ok := e.lookup(exec.Name)
 	if !ok {
@@ -298,18 +389,17 @@ func (e *Engine) execute(ctx context.Context, id string) {
 		return
 	}
 
-	// Only a resume needs prior step results. A first attempt has Attempts == 1
-	// (StartExecution just set it) and thus no checkpoints, so we skip the read.
+	// Only a resume (Attempts > 1) needs prior step results. Read them from the
+	// hot store first; fall back to the durable history when the hot record was
+	// lost (e.g. recovery from Postgres after a Redis flush).
 	completed := make(map[int]StepResult)
-	if exec.Attempts > 1 {
-		steps, err := e.history.GetSteps(ctx, id)
+	if attempts > 1 {
+		steps, err := e.loadSteps(ctx, id)
 		if err != nil {
 			e.logger.Error("flowengine load steps failed", "workflow_id", id, "error", err)
 			return
 		}
-		for _, s := range steps {
-			completed[s.StepID] = StepResult{Output: s.Output, Error: s.Error}
-		}
+		completed = steps
 	}
 
 	w := &WorkflowContext{
@@ -328,39 +418,104 @@ func (e *Engine) execute(ctx context.Context, id string) {
 	e.finish(ctx, id, StatusCompleted, output, "")
 }
 
-// finish records the terminal outcome durably and signals waiters with the
-// result so Await returns without touching the history store.
-func (e *Engine) finish(ctx context.Context, id string, status WorkflowStatus, output []byte, errStr string) {
-	_ = e.history.CompleteExecution(ctx, id, status, output, errStr, e.now())
-	_ = e.state.SetStatus(ctx, id, status)
-	_ = e.state.SignalCompletion(ctx, id, CompletionResult{Status: status, Output: output, Error: errStr})
+// loadSteps returns memoized step results, preferring the hot store and falling
+// back to the durable history if the hot record is empty.
+func (e *Engine) loadSteps(ctx context.Context, id string) (map[int]StepResult, error) {
+	hot, err := e.state.GetSteps(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(hot) > 0 {
+		return hot, nil
+	}
+	rows, err := e.history.GetSteps(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int]StepResult, len(rows))
+	for _, s := range rows {
+		out[s.StepID] = StepResult{Output: s.Output, Error: s.Error}
+	}
+	return out, nil
 }
 
-// Recover re-enqueues executions that were left PENDING or RUNNING, for example
-// because a worker crashed mid-flight. Because step results are checkpointed in
-// the HistoryStore, re-execution resumes rather than restarts.
+// finish writes the terminal outcome to the hot store, signals waiters with the
+// result, and mirrors the completion to the durable history in the background.
+func (e *Engine) finish(ctx context.Context, id string, status WorkflowStatus, output []byte, errStr string) {
+	_ = e.state.FinalizeExecution(ctx, id, status, output, errStr)
+	e.persist(id, "complete", func(ctx context.Context) error {
+		return e.history.CompleteExecution(ctx, id, status, output, errStr, e.now())
+	})
+}
+
+// Recover re-enqueues executions that were left non-terminal, for example
+// because a worker crashed mid-flight. It unions incomplete work from the hot
+// StateStore (the common case) with the durable HistoryStore (which also covers
+// records whose hot copy was lost), hydrating the hot store from history when
+// needed so a worker can run them. Step checkpoints make re-execution resume
+// rather than restart.
 func (e *Engine) Recover(ctx context.Context) error {
-	incomplete, err := e.history.ListIncomplete(ctx)
-	if err != nil {
-		return err
-	}
-	for _, exec := range incomplete {
-		queue := exec.Queue
+	seen := make(map[string]bool)
+	enqueue := func(id, queue string) error {
+		if seen[id] {
+			return nil
+		}
+		seen[id] = true
 		if queue == "" {
 			queue = e.queue
 		}
-		if err := e.state.Enqueue(ctx, queue, exec.ID); err != nil {
+		return e.state.Enqueue(ctx, queue, id)
+	}
+
+	hotIDs, err := e.state.ListIncomplete(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range hotIDs {
+		st, ok, err := e.state.GetExecution(ctx, id)
+		if err != nil {
+			return err
+		}
+		queue := e.queue
+		if ok {
+			queue = st.Queue
+		}
+		if err := enqueue(id, queue); err != nil {
+			return err
+		}
+	}
+
+	durable, err := e.history.ListIncomplete(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rec := range durable {
+		if !seen[rec.ID] {
+			// Hydrate the hot record from durable history so the worker can run
+			// it entirely from the StateStore.
+			if _, ok, err := e.state.GetExecution(ctx, rec.ID); err != nil {
+				return err
+			} else if !ok {
+				if err := e.state.PutExecution(ctx, ExecutionState{
+					ID: rec.ID, Name: rec.Name, Queue: rec.Queue, Input: rec.Input,
+					Status: rec.Status, Attempts: rec.Attempts,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		if err := enqueue(rec.ID, rec.Queue); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// GetStatus returns the current status of a workflow, preferring the live
+// GetStatus returns the current status of a workflow, preferring the hot
 // StateStore and falling back to durable history.
 func (e *Engine) GetStatus(ctx context.Context, id string) (WorkflowStatus, error) {
-	if status, ok, err := e.state.GetStatus(ctx, id); err == nil && ok {
-		return status, nil
+	if st, ok, err := e.state.GetExecution(ctx, id); err == nil && ok {
+		return st.Status, nil
 	}
 	exec, err := e.history.GetExecution(ctx, id)
 	if err != nil {
@@ -386,7 +541,19 @@ func (e *Engine) Await(ctx context.Context, id string) ([]byte, error) {
 		if !errors.Is(err, ErrQueueEmpty) {
 			return nil, err
 		}
-		// Timed out waiting for a signal: reconcile against durable history.
+		// Timed out waiting for a signal: reconcile against the hot store, then
+		// the durable history.
+		if st, ok, err := e.state.GetExecution(ctx, id); err != nil {
+			return nil, err
+		} else if ok {
+			if st.Status.Terminal() {
+				return terminalResult(id, st.Status, st.Output, st.Error)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		exec, err := e.history.GetExecution(ctx, id)
 		if err != nil {
 			return nil, err
